@@ -111,6 +111,9 @@ TICKET_EXTENSIONS: tuple[str, ...] = (".txt", ".md")
 # ─── 執行期資料 (checkpoint 資料庫) 與日誌 ───
 DATA_DIR: Path = _env_path("DATA_DIR", BASE_DIR / "data")
 CHECKPOINT_DB_PATH: Path = _env_path("CHECKPOINT_DB_PATH", DATA_DIR / "checkpoints.sqlite")
+INVENTORY_DB_PATH: Path = _env_path("INVENTORY_DB_PATH", DATA_DIR / "inventory.sqlite")
+INVENTORY_TTL_MINUTES: int = _env_int("INVENTORY_TTL_MINUTES", 30)
+EXPORTS_DIR: Path = _env_path("EXPORTS_DIR", DATA_DIR / "exports")
 LOG_DIR: Path = _env_path("LOG_DIR", BASE_DIR / "logs")
 LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
 

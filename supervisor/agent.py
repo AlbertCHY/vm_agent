@@ -13,7 +13,11 @@ from subgraphs.vm_disk import adjust_vm_disk
 from subgraphs.vm_provisioning import deploy_vm_pipeline
 from tools import (
     query_vm_by_ip,
+    query_vm_detail,
     list_project_deployments,
+    summarize_vm_resources,
+    search_vm_inventory,
+    export_vm_inventory,
     diagnose_vm_system_health,
     diagnose_vm_auth_issue,
     diagnose_vm_file_transfer,
@@ -28,7 +32,11 @@ from tools import (
 SUPERVISOR_TOOLS: list[BaseTool] = [
     # 維運查詢與 Linux VM 診斷工具組 (Ops & Diag)
     query_vm_by_ip,
+    query_vm_detail,
     list_project_deployments,
+    summarize_vm_resources,
+    search_vm_inventory,
+    export_vm_inventory,
     diagnose_vm_system_health,
     diagnose_vm_auth_issue,
     diagnose_vm_file_transfer,

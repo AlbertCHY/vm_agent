@@ -160,7 +160,7 @@ def test_ssh_ensure_initial_login_pam_and_fallback(monkeypatch, tmp_path):
         return ssh.ERR_AUTH, "", "auth failed"
 
     monkeypatch.setattr(ssh, "exec_command", fake_exec_pam)
-    monkeypatch.setattr(ssh, "_handle_pam_expired_password", lambda *a: (True, "PAM 已改密碼"))
+    monkeypatch.setattr(ssh, "_handle_pam_expired_password", lambda *a: (0, "PAM 已改密碼"))
     ec, active_pw, pam_changed, msg = ssh.ensure_initial_login("10.0.0.10", "user1", "old-pw", "new-pw")
     assert ec == 0 and active_pw == "new-pw" and pam_changed is True and "PAM" in msg
 
@@ -175,3 +175,91 @@ def test_ssh_ensure_initial_login_pam_and_fallback(monkeypatch, tmp_path):
     )
     ec2, active_pw2, pam2, _ = ssh2.ensure_initial_login("10.0.0.10", "user1", None, "new-pw")
     assert ec2 == 0 and active_pw2 is None and pam2 is False
+
+
+def test_ssh_ensure_initial_login_preserves_connectivity_errors(monkeypatch, tmp_path):
+    """連不上目標 VM (逾時/不可達) 時應立即回傳真實連線錯誤，不能誤判為密碼錯誤"""
+    ssh = SSHClient(key_path=tmp_path / "missing_key")
+
+    # 1. 第一步 init_password 連線逾時 / 不可達：應立即停止，不觸發 PAM 也不提示檢查 BOOTSTRAP_INIT_PASSWORD
+    for err_code, err_text in (
+        (ssh.ERR_TIMEOUT, "SSH 連線逾時 (8s)：10.0.0.10 - timed out"),
+        (ssh.ERR_UNREACHABLE, "主機不可達或連線被拒：10.0.0.10:22 - refused"),
+    ):
+        for os_type in ("linux", "windows"):
+            pam_called = False
+
+            def _fail_if_called(*a):
+                nonlocal pam_called
+                pam_called = True
+                return ssh.ERR_TIMEOUT, "should not be called"
+
+            monkeypatch.setattr(ssh, "exec_command", lambda *a, **kw: (err_code, "", err_text))
+            monkeypatch.setattr(ssh, "_handle_pam_expired_password", _fail_if_called)
+
+            ec, pw, pam_changed, msg = ssh.ensure_initial_login(
+                "10.0.0.10", "user1", "init-pw", "new-pw", os_type=os_type,
+            )
+            assert ec == err_code
+            assert pw is None and pam_changed is False
+            assert msg == err_text
+            assert "BOOTSTRAP_INIT_PASSWORD" not in msg
+            assert not pam_called
+
+    # 2. 第一步通過協定但進入 PAM 階段才逾時 / 不可達：同樣應保留該錯誤碼與訊息
+    monkeypatch.setattr(ssh, "exec_command", lambda *a, **kw: (ssh.ERR_AUTH, "", "auth fail"))
+    monkeypatch.setattr(ssh, "_handle_pam_expired_password", lambda *a: (ssh.ERR_TIMEOUT, "SSH 連線逾時 (10s)"))
+    ec_pam, _, _, msg_pam = ssh.ensure_initial_login("10.0.0.10", "user1", "init-pw", "new-pw")
+    assert ec_pam == ssh.ERR_TIMEOUT
+    assert "逾時" in msg_pam
+    assert "BOOTSTRAP_INIT_PASSWORD" not in msg_pam
+
+    # 3. 真實認證失敗 (所有憑證皆回傳 ERR_AUTH)：維持提示檢查 BOOTSTRAP_INIT_PASSWORD
+    monkeypatch.setattr(ssh, "exec_command", lambda *a, **kw: (ssh.ERR_AUTH, "", "auth fail"))
+    monkeypatch.setattr(ssh, "_handle_pam_expired_password", lambda *a: (ssh.ERR_AUTH, "SSH 密碼驗證失敗"))
+    ec_auth, _, _, msg_auth = ssh.ensure_initial_login("10.0.0.10", "user1", "wrong-pw", "new-pw")
+    assert ec_auth == ssh.ERR_AUTH
+    assert "BOOTSTRAP_INIT_PASSWORD" in msg_auth
+
+
+def test_pam_expired_password_classifies_socket_and_ssh_errors(monkeypatch, tmp_path):
+    """_handle_pam_expired_password 應比照 _connect 區分 Timeout / Unreachable / Auth / SSH 錯誤"""
+    import paramiko
+    import clients.ssh_client as ssh_mod
+
+    ssh = SSHClient(key_path=tmp_path / "missing_key")
+
+    # 1. TimeoutError -> ERR_TIMEOUT
+    monkeypatch.setattr(ssh_mod.socket, "create_connection", lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("timed out")))
+    code, msg = ssh._handle_pam_expired_password("10.0.0.10", "user1", "old", "new")
+    assert code == ssh.ERR_TIMEOUT and "逾時" in msg
+
+    # 2. ConnectionRefusedError -> ERR_UNREACHABLE
+    monkeypatch.setattr(ssh_mod.socket, "create_connection", lambda *a, **kw: (_ for _ in ()).throw(ConnectionRefusedError("refused")))
+    code, msg = ssh._handle_pam_expired_password("10.0.0.10", "user1", "old", "new")
+    assert code == ssh.ERR_UNREACHABLE and "不可達" in msg
+
+    # 3. paramiko.AuthenticationException -> ERR_AUTH; paramiko.SSHException -> ERR_SSH
+    class DummySock:
+        pass
+
+    for exc, expected_code in (
+        (paramiko.AuthenticationException("bad password"), ssh.ERR_AUTH),
+        (paramiko.SSHException("banner failed"), ssh.ERR_SSH),
+    ):
+        closed = {"flag": False}
+
+        class FakeTransport:
+            def __init__(self, sock):
+                pass
+
+            def start_client(self, timeout=None):
+                raise exc
+
+            def close(self):
+                closed["flag"] = True
+
+        monkeypatch.setattr(ssh_mod.socket, "create_connection", lambda *a, **kw: DummySock())
+        monkeypatch.setattr(ssh_mod.paramiko, "Transport", FakeTransport)
+        code, _ = ssh._handle_pam_expired_password("10.0.0.10", "user1", "old", "new")
+        assert code == expected_code and closed["flag"] is True

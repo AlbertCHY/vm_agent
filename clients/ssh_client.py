@@ -33,6 +33,8 @@ class SSHClient:
     ERR_UNREACHABLE = -3  # 主機不可達 / 連線被拒
     ERR_TIMEOUT = -4      # 連線或指令逾時
     ERR_SSH = -5          # 其他 SSH / SFTP 協定錯誤
+    _NON_AUTH_ERRORS = (ERR_CONFIG, ERR_UNREACHABLE, ERR_TIMEOUT)
+    _HARD_ERRORS = (ERR_CONFIG, ERR_UNREACHABLE, ERR_TIMEOUT, ERR_SSH)
 
     def __init__(
         self,
@@ -129,13 +131,24 @@ class SSHClient:
         username: str,
         old_password: str,
         new_password: str,
-    ) -> tuple[bool, str]:
+    ) -> tuple[int, str]:
         """
         處理新 VM 模板首次 SSH 連線時因密碼過期 (PAM password expired) 強制要求立即變更密碼的情境。
         同時相容：
           1. Keyboard-Interactive 認證階段要求輸入 Current / New / Retype password
           2. 密碼認證通過後，開啟 PTY Shell 時由 PAM 互動提示輸入 Current / New / Retype password
+
+        Returns:
+            (exit_code, status_message) — 0 代表成功改密碼；< 0 對應 ERR_* 錯誤碼。
         """
+        if paramiko is None:
+            return self.ERR_CONFIG, "尚未安裝 paramiko 套件，請執行 pip install paramiko"
+
+        try:
+            ipaddress.ip_address(ip.strip())
+        except ValueError:
+            return self.ERR_CONFIG, f"無效的 IP 位址格式: {ip}"
+
         host = ip.strip()
         transport: Optional["paramiko.Transport"] = None
         try:
@@ -161,14 +174,16 @@ class SSHClient:
             try:
                 transport.auth_interactive(username, _kbd_handler)
             except paramiko.SSHException:
+                if not transport.is_active():
+                    raise
                 if not transport.is_authenticated():
                     transport.auth_password(username, old_password)
 
             if not transport.is_authenticated():
-                return False, "認證未通過"
+                return self.ERR_AUTH, "認證未通過"
 
             if changed_in_kbd:
-                return True, "已於 SSH keyboard-interactive 階段完成首次強制改密碼"
+                return 0, "已於 SSH keyboard-interactive 階段完成首次強制改密碼"
 
             # 開啟 PTY Session 處理登入後 PAM 強制改密碼提示
             chan = transport.open_session(timeout=self.timeout)
@@ -194,7 +209,7 @@ class SSHClient:
                         )
                     ):
                         chan.close()
-                        return True, "已於 PTY Shell 完成首次登入強制改密碼"
+                        return 0, "已於 PTY Shell 完成首次登入強制改密碼"
 
                     # 1. 要求輸入目前(舊)密碼
                     if not sent_current and re.search(
@@ -226,7 +241,7 @@ class SSHClient:
                     # 若已經出現一般 Shell Prompt ($ 或 #) 且無 expired 字眼，代表其實沒過期
                     if sent_new == 0 and not sent_current and re.search(r"[\$#]\s*$", clean_tail) and "expired" not in clean_tail:
                         chan.close()
-                        return False, "未出現強制改密碼提示"
+                        return self.ERR_AUTH, "未出現強制改密碼提示"
                 else:
                     if chan.closed or chan.exit_status_ready():
                         break
@@ -234,11 +249,19 @@ class SSHClient:
 
             chan.close()
             if sent_new >= 2:
-                return True, "已送出新密碼完成首次強制改密碼"
-            return False, f"PAM 互動改密碼未完成，最後輸出：{buf[-200:].strip()}"
+                return 0, "已送出新密碼完成首次強制改密碼"
+            return self.ERR_AUTH, f"PAM 互動改密碼未完成，最後輸出：{buf[-200:].strip()}"
 
+        except paramiko.AuthenticationException as e:
+            return self.ERR_AUTH, f"SSH 密碼驗證失敗 ({username}@{host})：{e}"
+        except paramiko.SSHException as e:
+            return self.ERR_SSH, f"SSH 協定錯誤 ({host})：{e}"
+        except (socket.timeout, TimeoutError) as e:
+            return self.ERR_TIMEOUT, f"SSH 連線逾時 ({self.timeout}s)：{host} - {e}"
+        except (paramiko.ssh_exception.NoValidConnectionsError, ConnectionError, OSError) as e:
+            return self.ERR_UNREACHABLE, f"主機不可達或連線被拒：{host}:{self.port} - {e}"
         except Exception as e:
-            return False, f"{type(e).__name__}: {e}"
+            return self.ERR_SSH, f"SSH 連線發生未預期錯誤 ({host})：{type(e).__name__}: {e}"
         finally:
             if transport is not None:
                 try:
@@ -275,29 +298,38 @@ class SSHClient:
             if ec == 0 and username.lower() in out.lower() and "expired" not in combined and "change your password" not in combined:
                 return 0, init_password, False, "使用初始預設密碼連線正常"
 
+            # 連線失敗 / 逾時 / 設定錯誤直接回傳，避免誤進 PAM 或後續憑證重試後被當成密碼錯誤
+            if ec in self._NON_AUTH_ERRORS or (is_windows and ec == self.ERR_SSH):
+                return ec, None, False, err
+
             # 2. Linux 若因密碼過期導致 exec_command 失敗或出現 expired 提示，啟動 PAM 互動改密碼
             if not is_windows:
-                changed, msg = self._handle_pam_expired_password(ip, username, init_password, new_password)
-                if changed:
+                pam_code, msg = self._handle_pam_expired_password(ip, username, init_password, new_password)
+                if pam_code == 0:
                     ec_new, out_new, err_new = self.exec_command(
                         ip, "whoami", username=username, password=new_password, cmd_timeout=8
                     )
                     if ec_new == 0 and username.lower() in out_new.lower():
                         return 0, new_password, True, msg
+                    ret_code = ec_new if ec_new < 0 else self.ERR_AUTH
                     return (
-                        self.ERR_AUTH,
+                        ret_code,
                         None,
                         True,
                         f"已執行 PAM 改密碼 ({msg})，但以新密碼驗證失敗：{err_new or out_new}",
                     )
+                if pam_code in self._HARD_ERRORS:
+                    return pam_code, None, False, msg
 
         # 3. 嘗試是否已經是 new_password 或已配置 SSH 私鑰
         if new_password:
-            ec2, out2, _ = self.exec_command(
+            ec2, out2, err2 = self.exec_command(
                 ip, "whoami", username=username, password=new_password, cmd_timeout=6, **exec_kw
             )
             if ec2 == 0 and username.lower() in out2.lower():
                 return 0, new_password, False, "已使用新密碼連線成功"
+            if ec2 in self._HARD_ERRORS:
+                return ec2, None, False, err2
 
         if self.key_path.exists():
             ec3, out3, err3 = self.exec_command(
@@ -305,7 +337,7 @@ class SSHClient:
             )
             if ec3 == 0 and username.lower() in out3.lower():
                 return 0, None, False, "已使用 SSH 私鑰免密連線成功"
-            if not init_password:
+            if ec3 in self._HARD_ERRORS or not init_password:
                 return ec3, None, False, err3
 
         return self.ERR_AUTH, None, False, f"無法以初始密碼或私鑰登入 {username}@{ip} (請確認 BOOTSTRAP_INIT_PASSWORD 是否正確)"

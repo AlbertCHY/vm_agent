@@ -2,8 +2,6 @@
 import re
 from typing import Any, Optional
 
-import requests
-
 from clients.aria.session import AriaSession
 
 
@@ -23,6 +21,11 @@ def summarize_resource(res: dict[str, Any]) -> dict[str, Any]:
             "power_state": props.get("powerState"),
             "dependency": props.get("dependsOn"),
         })
+    elif "disk" in rtype.lower() or "volume" in rtype.lower():
+        summary.update({
+            "capacity_gb": props.get("capacityGb") or props.get("capacityInGB"),
+            "disk_type": props.get("type"),
+        })
     return {k: v for k, v in summary.items() if v not in (None, "")}
 
 
@@ -39,6 +42,14 @@ def _group(rtype: str) -> str:
     return "others"
 
 
+def group_resources(resources: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """將 Deployment resources 依類型分組並精簡為關鍵欄位"""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for r in resources:
+        grouped.setdefault(_group(r.get("type") or ""), []).append(summarize_resource(r))
+    return grouped
+
+
 class DeploymentAPI:
     def __init__(self, session: AriaSession):
         self.s = session
@@ -50,6 +61,29 @@ class DeploymentAPI:
 
     def resources(self, deployment_id: str) -> list[dict[str, Any]]:
         return self.s.get_all_pages(f"/deployment/api/deployments/{deployment_id}/resources")
+
+    def list_all_with_meta(
+        self,
+        expand: Optional[str] = None,
+        page_size: int = 100,
+        max_pages: int = 50,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        params = {"expand": expand} if expand else None
+        return self.s.get_all_pages_with_meta(
+            "/deployment/api/deployments",
+            params=params,
+            page_size=page_size,
+            max_pages=max_pages,
+        )
+
+    def find_by_name(self, name: str) -> list[dict[str, Any]]:
+        kw = name.strip()
+        if not kw:
+            return []
+        data = self.s.get("/deployment/api/deployments", params={"search": kw, "size": 20})
+        items = data.get("content", []) if isinstance(data, dict) else []
+        exact = [d for d in items if (d.get("name") or "").strip().lower() == kw.lower()]
+        return exact or items
 
     def list_by_project(self, project_id: str, search: Optional[str] = None,
                         expand_resources: bool = False) -> list[dict[str, Any]]:
@@ -79,25 +113,6 @@ class DeploymentAPI:
         numbers = [int(m.group(1)) for d in self.list_by_project(project_id, search=prefix)
                    if (m := pattern.match(d.get("name") or ""))]
         return max(numbers, default=0) + 1
-
-    def describe(self, deployment_id: str) -> dict[str, Any]:
-        """Deployment 基本資訊與依類型分組的資源 (查詢失敗時以 error 欄位回報)"""
-        out: dict[str, Any] = {}
-        try:
-            dep = self.get(deployment_id)
-            out["deployment"] = {k: dep.get(src) for k, src in
-                                 (("name", "name"), ("status", "status"), ("created_by", "createdBy"),
-                                  ("created_at", "createdAt"))}
-        except requests.RequestException as e:
-            out["deployment"] = {"error": f"無法取得 Deployment 資訊: {e}"}
-        try:
-            grouped: dict[str, list[dict[str, Any]]] = {}
-            for r in self.resources(deployment_id):
-                grouped.setdefault(_group(r.get("type") or ""), []).append(summarize_resource(r))
-            out["deployment_resources"] = grouped
-        except requests.RequestException as e:
-            out["deployment_resources"] = {"error": f"無法取得 Deployment 資源: {e}"}
-        return out
 
     # ─── Request 狀態 (第 3 階段：等待建立完成) ───
     def get_request(self, request_id: str) -> dict[str, Any]:

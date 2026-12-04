@@ -109,9 +109,14 @@ class AriaSession:
             raise requests.HTTPError(f"HTTP {resp.status_code}: {resp.text[:500]}", response=resp)
         return resp.json() if resp.content else {}
 
-    def get_all_pages(self, path: str, params: Optional[dict[str, Any]] = None,
-                      page_size: int = 100, max_pages: int = 20) -> list[dict[str, Any]]:
-        """處理 page/size 分頁，回傳所有 content 項目"""
+    def get_all_pages_with_meta(
+        self,
+        path: str,
+        params: Optional[dict[str, Any]] = None,
+        page_size: int = 100,
+        max_pages: int = 20,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """處理 page/size 分頁，回傳 (所有項目, 是否因達到 max_pages 而截斷)"""
         items: list[dict[str, Any]] = []
         base = dict(params or {})
         seen_first: set[Any] = set()
@@ -121,12 +126,19 @@ class AriaSession:
             # 防呆：若 API 忽略 page 參數而重複回傳同一頁，立即停止
             first = (content[0].get("id") if content and isinstance(content[0], dict) else None)
             if first is not None and first in seen_first:
-                break
+                return items, False
             seen_first.add(first)
             items.extend(content)
             total_pages = data.get("totalPages") if isinstance(data, dict) else None
             if not content or (isinstance(data, dict) and data.get("last") is True):
-                break
+                return items, False
             if total_pages is not None and page + 1 >= total_pages:
-                break
+                return items, False
+        logger.warning("Aria 分頁達上限 max_pages=%s，資料可能不完整：%s (已取得 %s 筆)", max_pages, path, len(items))
+        return items, True
+
+    def get_all_pages(self, path: str, params: Optional[dict[str, Any]] = None,
+                      page_size: int = 100, max_pages: int = 20) -> list[dict[str, Any]]:
+        """處理 page/size 分頁，回傳所有 content 項目"""
+        items, _ = self.get_all_pages_with_meta(path, params=params, page_size=page_size, max_pages=max_pages)
         return items

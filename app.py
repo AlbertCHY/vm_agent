@@ -17,6 +17,7 @@ from cli.jobs import handle_jobs
 from cli.render import console
 from cli.session import check_startup_interrupted_session, resolve_dangling_interrupts, run_turn
 from core.logging_setup import setup_logging
+from core.inventory import get_inventory_store
 from core.persistence import acquire_background_lock
 from subgraphs.jobs import (
     REVIEW_STAGES,
@@ -36,6 +37,7 @@ def _help_text() -> str:
         "  [cyan]/tickets[/cyan]   列出 tickets 資料夾中的工單檔案",
         "  [cyan]/paste[/cyan]     貼上整份工單純文字 (存入 tickets 資料夾後交給 Agent 處理)",
         "  [cyan]/jobs[/cyan]      VM 追蹤工作：查看申請後的建立進度，處理硬碟調整 / 初始設定審核",
+        "  [cyan]/sync[/cyan]      同步 Aria Automation VM 資產快取至本機 SQLite (強制覆蓋可加 --force)",
         "  [cyan]/new[/cyan]       開啟新的對話 Session",
         "  [cyan]/help[/cyan]      顯示說明",
         "  [cyan]exit[/cyan]       離開程式",
@@ -119,6 +121,33 @@ def process_ticket_file(agent, filename: str):
         run_turn(agent, thread_id, reply, kind="ticket")
 
 
+def sync_inventory(force: bool = False):
+    """手動從 Aria Automation 同步 VM 資產快取至本機 SQLite"""
+    store = get_inventory_store()
+    try:
+        with console.status("[cyan]正在同步 Aria Automation VM 資產至本機快取...[/cyan]"):
+            res = store.sync_from_aria(force=force)
+    except Exception as e:
+        console.print(f"[red]❌ 資產同步失敗：{escape(f'{type(e).__name__}: {e}')}[/red]")
+        return
+
+    table = Table(title="📦 Aria VM 資產同步完成", show_header=False, title_justify="left")
+    table.add_column("項目", style="cyan", width=16)
+    table.add_column("內容", style="white")
+    table.add_row("同步時間", escape(str(res.get("synced_at_iso") or "")))
+    table.add_row("狀態", escape(str(res.get("status") or "ok")))
+    table.add_row("耗時", f"{res.get('duration_sec', 0)} 秒")
+    table.add_row("VM 總數", f"{res.get('vm_count', 0)} 台 (開機 {res.get('powered_on', 0)} / 關機 {res.get('powered_off', 0)})")
+    table.add_row("Deployments", f"{res.get('deployment_count', 0)} 個")
+    table.add_row("總資源", f"{res.get('total_cpu', 0)} vCPU / {res.get('total_memory_gb', 0)} GB RAM / {res.get('total_disk_gb', 0)} GB Disk")
+    if res.get("vms_without_disk_info"):
+        table.add_row("無磁碟明細", f"{res['vms_without_disk_info']} 台 (無對應 Deployment 資源)")
+    if res.get("sync_warning"):
+        table.add_row("警告", f"[yellow]{escape(str(res['sync_warning']))}[/yellow]")
+    table.add_row("快取檔案", escape(str(store.path)))
+    console.print(table)
+
+
 def _show_notices() -> str:
     """印出背景工作的完成/待審核通知，並回傳輸入提示 (有待審核工作時顯示數量)"""
     for notice in drain_notices():
@@ -174,6 +203,14 @@ def run_interactive(agent):
                 process_ticket_file(agent, filename)
         elif cmd == "/jobs":
             handle_jobs()
+        elif cmd == "/sync" or cmd.startswith("/sync "):
+            parts = cmd.split()
+            if len(parts) == 1:
+                sync_inventory()
+            elif parts[1] in ("--force", "-f"):
+                sync_inventory(force=True)
+            else:
+                console.print("[yellow]用法：/sync 或 /sync --force[/yellow]")
         elif cmd == "/new":
             thread_id = f"chat-{uuid.uuid4().hex[:6]}"
             console.print(f"[dim]已開啟新對話 Session ID: {thread_id}[/dim]")

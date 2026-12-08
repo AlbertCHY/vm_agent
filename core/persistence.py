@@ -15,7 +15,7 @@ import time
 from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 import config
 
@@ -114,6 +114,12 @@ class AppStore:
                     created_at REAL,
                     updated_at REAL
                 );
+                CREATE TABLE IF NOT EXISTS thread_mask_terms (
+                    thread_id  TEXT NOT NULL,
+                    term       TEXT NOT NULL,
+                    created_at REAL,
+                    PRIMARY KEY (thread_id, term)
+                );
                 """
             )
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(background_jobs)").fetchall()}
@@ -142,6 +148,28 @@ class AppStore:
         if not row:
             return None
         return dict(zip(_SESSION_KEYS, row))
+
+    def add_mask_terms(self, thread_id: str, terms: Iterable[str]) -> None:
+        cleaned = [str(t).strip() for t in terms if t and str(t).strip()]
+        if not cleaned or not thread_id:
+            return
+        now = time.time()
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO thread_mask_terms(thread_id, term, created_at) VALUES (?, ?, ?)",
+                [(thread_id, term, now) for term in cleaned],
+            )
+            self._conn.commit()
+
+    def get_mask_terms(self, thread_id: str) -> list[str]:
+        if not thread_id:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT term FROM thread_mask_terms WHERE thread_id = ? ORDER BY created_at ASC, term ASC",
+                (thread_id,),
+            ).fetchall()
+        return [str(r[0]) for r in rows if r and r[0]]
 
     def archive_session(self, thread_id: str) -> None:
         with self._lock:

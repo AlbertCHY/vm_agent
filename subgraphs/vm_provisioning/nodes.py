@@ -17,6 +17,7 @@ import config
 from clients.aria import get_aria_client
 from clients.aria.models import FormField
 from core.policy import get_vm_policy
+from core.privacy import get_privacy_masker
 from core.progress import emit
 from core.secrets import get_audit_sink
 from subgraphs.common.review import APPROVE, EDIT, REJECT, SKIP, ReviewField, ask_review, review_request
@@ -33,13 +34,34 @@ def _fields(state: ProvisioningState) -> list[FormField]:
     return [FormField.model_validate(f) for f in state.get("fields") or []]
 
 
+_CHOOSE_SAFE_KEYS = ("project", "os_family", "os_version", "function", "storage_type", "sg", "cluster")
+
+
 def _context(state: ProvisioningState) -> str:
-    """提供給 choose() 的需求內容：累積意圖 + 審核退回意見"""
+    """提供給 choose() 的需求內容：僅傳非敏感意圖欄位 + 審核退回意見"""
     intent = state.get("intent") or {}
+    safe = {k: intent[k] for k in _CHOOSE_SAFE_KEYS if intent.get(k) not in (None, "")}
     feedback = [m.content for m in state.get("messages", []) if isinstance(m, HumanMessage)
                 and str(m.content).startswith("人工審查已退回")]
-    ctx = json.dumps({k: v for k, v in intent.items() if v not in (None, "")}, ensure_ascii=False)
+    ctx = json.dumps(safe, ensure_ascii=False)
     return ctx + ("\n" + "\n".join(feedback[-2:]) if feedback else "")
+
+
+def _unmask_intent_for_resolve(intent: dict[str, Any]) -> dict[str, Any]:
+    """將維持在 state 中的假名化 intent 暫時還原為真值，供表單解析、審核與送出使用"""
+    masker = get_privacy_masker()
+    if not masker.enabled:
+        return intent
+    out = dict(intent)
+    if isinstance(out.get("static_ip"), str):
+        out["static_ip"] = masker.unmask_ip(out["static_ip"])
+    for key in ("ap_owner", "os_owner", "db_owner"):
+        if isinstance(out.get(key), str):
+            out[key] = masker.unmask_name_value(out[key])
+    for key in ("description", "case_no", "ap_unit", "deployment_name", "function"):
+        if isinstance(out.get(key), str):
+            out[key] = masker.unmask_text(out[key])
+    return out
 
 
 # 1. 意圖抽取
@@ -133,7 +155,8 @@ def resolve_fields(state: ProvisioningState) -> dict[str, Any]:
         return aria.deployments.next_serial(project["id"], prefix) if project else 1
 
     values, sources, notes, errors = resolve_values(
-        state.get("intent") or {}, project, fields, state.get("overrides") or {},
+        _unmask_intent_for_resolve(state.get("intent") or {}),
+        project, fields, state.get("overrides") or {},
         policy, choose_os_image, next_serial,
     )
     return {
@@ -157,6 +180,19 @@ def validate(state: ProvisioningState) -> dict[str, Any]:
         missing += m
     else:
         errs, notes = [], []
+
+    masker = get_privacy_masker()
+    if masker.enabled:
+        dep_name = values.get(DEPLOYMENT_NAME)
+        if not is_blank(dep_name) and masker.has_masked_residue(str(dep_name)):
+            errs.append(f"部署名稱 [{DEPLOYMENT_NAME}] 含有未還原的遮罩殘留，請以 E 修正後再送出")
+        for f in fields:
+            if not f.is_visible(values):
+                continue
+            val = values.get(f.id)
+            if not is_blank(val) and masker.has_masked_residue(str(val)):
+                errs.append(f"{f.label} [{f.id}] 含有未還原的遮罩殘留，請以 E 修正後再送出")
+
     return {"missing": missing,
             "errors": (state.get("errors") or []) + errs,
             "notes": (state.get("notes") or []) + notes}
@@ -237,12 +273,13 @@ def human_review(state: ProvisioningState) -> dict[str, Any]:
             "messages": [AIMessage(content=f"🚫 已取消此 VM 申請。{('原因: ' + reason) if reason else ''}")],
         }
 
-    # reject：帶意見重新抽取意圖，並清除模型的選擇快取
+    # reject：帶意見重新抽取意圖，並清除模型的選擇快取 (退回意見送入 parse_intent 前先遮罩)
+    feedback_text = get_privacy_masker().mask_text(decision.feedback or "請調整規格")
     return {
         **base,
         "choices": {},
         "submit_after_validate": False,
-        "messages": [HumanMessage(content=f"人工審查已退回，意見為: {decision.feedback or '請調整規格'}")],
+        "messages": [HumanMessage(content=f"人工審查已退回，意見為: {feedback_text}")],
     }
 
 

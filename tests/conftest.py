@@ -25,6 +25,7 @@ os.environ["POLICIES_DIR"] = str(_POLICIES)
 os.environ["DATA_DIR"] = str(_TMP / "data")
 os.environ["LOG_DIR"] = str(_TMP / "logs")
 os.environ["SHOW_AGENT_THOUGHTS"] = "false"
+os.environ["PRIVACY_MASK_ENABLED"] = "false"
 os.environ.setdefault("GOOGLE_API_KEY", "test-key")
 
 FIXTURES = Path(__file__).parent / "fixtures"

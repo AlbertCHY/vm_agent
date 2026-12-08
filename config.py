@@ -127,6 +127,15 @@ JOB_DAY2_TIMEOUT_MINUTES: float = float(os.getenv("JOB_DAY2_TIMEOUT_MINUTES", "3
 # ─── Policies (業務規則 TOML) ───
 POLICIES_DIR: Path = _env_path("POLICIES_DIR", BASE_DIR / "policies")
 
+# ─── 資料假名化遮罩 (送往雲端 Gemini 前的本機雙向轉換) ───
+PRIVACY_MASK_ENABLED: bool = _env_bool("PRIVACY_MASK_ENABLED", False)
+PRIVACY_MASK_SECRET: str = os.getenv("PRIVACY_MASK_SECRET", "").strip()
+PRIVACY_MASK_IP_CIDRS: tuple[str, ...] = tuple(
+    x.strip() for x in os.getenv(
+        "PRIVACY_MASK_IP_CIDRS", "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    ).split(",") if x.strip()
+)
+
 
 # ─── Prompts ───
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

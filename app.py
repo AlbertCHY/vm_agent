@@ -19,6 +19,7 @@ from cli.session import check_startup_interrupted_session, resolve_dangling_inte
 from core.logging_setup import setup_logging
 from core.inventory import get_inventory_store
 from core.persistence import acquire_background_lock
+from core.privacy import get_privacy_masker
 from subgraphs.jobs import (
     REVIEW_STAGES,
     count_jobs_in_stages,
@@ -220,6 +221,11 @@ def run_interactive(agent):
 
 def main():
     setup_logging()
+    try:
+        get_privacy_masker()
+    except ValueError as e:
+        console.print(f"[bold red]❌ 隱私遮罩設定錯誤：{escape(str(e))}[/bold red]")
+        sys.exit(1)
     config.TICKETS_DIR.mkdir(parents=True, exist_ok=True)
     agent = build_supervisor_agent()
     if acquire_background_lock():

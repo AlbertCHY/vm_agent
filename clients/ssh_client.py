@@ -52,6 +52,27 @@ class SSHClient:
         self.passphrase = passphrase if passphrase is not None else config.SSH_KEY_PASSPHRASE
         self.strict_host_key = config.SSH_STRICT_HOST_KEY if strict_host_key is None else strict_host_key
 
+    def _validate_target_ip(self, ip: str) -> tuple[Optional[str], int, str]:
+        """驗證 IP 格式並在啟用隱私遮罩時強制檢核目標必須為允許的內網網段 (Fail-Closed)"""
+        try:
+            ipaddress.ip_address(ip.strip())
+        except ValueError:
+            return None, self.ERR_CONFIG, f"無效的 IP 位址格式: {ip}"
+        host = ip.strip()
+
+        from core.privacy import get_privacy_masker
+        from core.secrets import get_audit_sink
+
+        masker = get_privacy_masker()
+        if masker.enabled and not masker.is_allowed_private_ip(host):
+            get_audit_sink().record("ssh_ip_blocked", ip=host)
+            return (
+                None,
+                self.ERR_CONFIG,
+                f"安全攔截：IP {host} 不在允許的內網網段 (PRIVACY_MASK_IP_CIDRS) 內，已拒絕 SSH 連線",
+            )
+        return host, 0, ""
+
     def _connect(
         self,
         ip: str,
@@ -63,11 +84,10 @@ class SSHClient:
         if paramiko is None:
             return None, self.ERR_CONFIG, "尚未安裝 paramiko 套件，請執行 pip install paramiko"
 
-        try:
-            ipaddress.ip_address(ip.strip())
-        except ValueError:
-            return None, self.ERR_CONFIG, f"無效的 IP 位址格式: {ip}"
-        host = ip.strip()
+        host, err_code, err_msg = self._validate_target_ip(ip)
+        if host is None:
+            return None, err_code, err_msg
+
         user = username or self.username
         conn_timeout = timeout or self.timeout
 
@@ -144,12 +164,10 @@ class SSHClient:
         if paramiko is None:
             return self.ERR_CONFIG, "尚未安裝 paramiko 套件，請執行 pip install paramiko"
 
-        try:
-            ipaddress.ip_address(ip.strip())
-        except ValueError:
-            return self.ERR_CONFIG, f"無效的 IP 位址格式: {ip}"
+        host, err_code, err_msg = self._validate_target_ip(ip)
+        if host is None:
+            return err_code, err_msg
 
-        host = ip.strip()
         transport: Optional["paramiko.Transport"] = None
         try:
             sock = socket.create_connection((host, self.port), timeout=self.timeout)
@@ -604,7 +622,9 @@ class SSHClient:
 
     def wait_port_ready(self, ip: str, initial_delay: float = 3.0, timeout: float = 20.0) -> bool:
         """等待遠端 SSH 服務完成重啟並重新接受 TCP 連線"""
-        host = ip.strip()
+        host, _, _ = self._validate_target_ip(ip)
+        if host is None:
+            return False
         if initial_delay > 0:
             time.sleep(initial_delay)
         deadline = time.time() + max(timeout, 1.0)

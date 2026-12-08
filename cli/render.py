@@ -8,6 +8,8 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
+from core.privacy import get_privacy_masker
+
 console = Console()
 
 
@@ -42,7 +44,8 @@ def msg_thoughts(msg: Any) -> str:
 
 
 def print_thoughts(text: str) -> None:
-    console.print(Panel(escape(text), title="💭 Agent 思考過程 (Thinking)", border_style="dim yellow", style="dim"))
+    display = get_privacy_masker().unmask_text(text)
+    console.print(Panel(escape(display), title="💭 Agent 思考過程 (Thinking)", border_style="dim yellow", style="dim"))
 
 
 def print_progress(event: dict[str, Any]) -> None:
@@ -82,7 +85,7 @@ def print_tool_result(msg: ToolMessage) -> None:
     if renderer and isinstance(getattr(msg, "artifact", None), dict):
         renderer(msg.artifact)
         return
-    text = msg_text(msg)
+    text = get_privacy_masker().unmask_text(msg_text(msg))
     try:
         preview = json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
     except (json.JSONDecodeError, TypeError):

@@ -8,6 +8,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 import config
 from clients.llm import get_llm
 from core.persistence import get_checkpointer
+from core.privacy import get_privacy_masker, wrap_tool_for_privacy
 from subgraphs.vm_bootstrap import bootstrap_vm_pipeline
 from subgraphs.vm_disk import adjust_vm_disk
 from subgraphs.vm_provisioning import deploy_vm_pipeline
@@ -62,12 +63,14 @@ def build_supervisor_agent(checkpointer: Optional[BaseCheckpointSaver] = None):
     預設使用 SQLite 持久化 checkpointer (data/checkpoints.sqlite)，子圖於工具中執行時也沿用它，
     因此等待人工審核或程式中斷的流程可在重啟後以相同 thread_id 繼續。
     """
+    get_privacy_masker()
     llm = get_llm()
     checkpointer = checkpointer or get_checkpointer()
+    tools = [wrap_tool_for_privacy(t) for t in SUPERVISOR_TOOLS]
 
     return create_agent(
         model=llm,
-        tools=SUPERVISOR_TOOLS,
+        tools=tools,
         system_prompt=SUPERVISOR_SYSTEM_PROMPT,
         checkpointer=checkpointer,
         name="cloud_ops_supervisor",

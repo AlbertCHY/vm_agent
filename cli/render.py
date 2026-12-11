@@ -44,8 +44,7 @@ def msg_thoughts(msg: Any) -> str:
 
 
 def print_thoughts(text: str) -> None:
-    display = get_privacy_masker().unmask_text(text)
-    console.print(Panel(escape(display), title="💭 Agent 思考過程 (Thinking)", border_style="dim yellow", style="dim"))
+    console.print(Panel(escape(text), title="💭 Agent 思考過程 (Thinking)", border_style="dim yellow", style="dim"))
 
 
 def print_progress(event: dict[str, Any]) -> None:

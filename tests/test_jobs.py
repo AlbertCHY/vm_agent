@@ -578,3 +578,62 @@ def test_custom_job_spec_works_without_modifying_manager_or_cli(job_env, monkeyp
         assert complete_job(jid) is None
     finally:
         registry._REGISTRY.pop(custom_kind, None)
+
+
+def test_handle_jobs_guards_stale_archived_and_stage_change(job_env, monkeypatch):
+    """驗證 /jobs 過期畫面防護：已封存工作不渲染空詳情也不問刪除；狀態變更後按 [C]/[X] 不誤觸重跑或取消"""
+    from subgraphs.jobs import BackgroundJob, archive_job
+
+    # 1. 背景完成並封存後按 [C]：不應呼叫 spawn_job_background / notify_poll_now，且不問是否移除
+    job_wait = start_build_job(deployment_id="dep-1", deployment_name="stale-build", auto_start=False)
+    spawned: list[str] = []
+    notified: list[str] = []
+    monkeypatch.setattr(jobs_cli, "spawn_job_background", lambda jid, **kw: spawned.append(jid))
+    monkeypatch.setattr(jobs_cli, "notify_poll_now", lambda jid: notified.append(jid))
+
+    prompts = iter(["1", "c"])
+
+    def fake_ask(msg, **kw):
+        ans = next(prompts)
+        if ans == "c":
+            # 模擬使用者停在 WAITING 畫面時，背景已完成串接並封存舊工作
+            archive_job(job_wait.id)
+        return ans
+
+    monkeypatch.setattr(jobs_cli.Prompt, "ask", fake_ask)
+    jobs_cli.handle_jobs()
+    assert spawned == []
+    assert notified == []
+
+    # 2. 過期清單選到已封存工作：直接返回，不進入刪除確認
+    archived_stub = BackgroundJob(
+        id=job_wait.id, thread_id=job_wait.thread_id, kind=KIND_BUILD, title="stale-build", stage=WAITING
+    )
+    monkeypatch.setattr(jobs_cli, "list_jobs", lambda **kw: [archived_stub])
+    asked_msgs: list[str] = []
+
+    def ask_list_only(msg, **kw):
+        asked_msgs.append(msg)
+        return "1"
+
+    monkeypatch.setattr(jobs_cli.Prompt, "ask", ask_list_only)
+    jobs_cli.handle_jobs()
+    assert len(asked_msgs) == 1  # 只問過一次清單選號，未問「從清單移除此工作？」
+
+    # 3. 停留 WAITING 時背景變成 DONE (未封存)，按 [X] 應改為刷新顯示終態而非直接 cancel_job
+    cancelled: list[str] = []
+    monkeypatch.setattr(jobs_cli, "cancel_job", lambda jid, **kw: cancelled.append(jid) or True)
+    job_running = BackgroundJob(
+        id="j-live", thread_id="job-j-live", kind=KIND_BUILD, title="live-vm", stage=WAITING, stage_label="Aria 建立中"
+    )
+    job_done = BackgroundJob(
+        id="j-live", thread_id="job-j-live", kind=KIND_BUILD, title="live-vm", stage=DONE, stage_label="建立完成"
+    )
+    seq = iter([job_running, job_done, job_done])
+    monkeypatch.setattr(jobs_cli, "list_jobs", lambda **kw: [job_running])
+    monkeypatch.setattr(jobs_cli, "get_job", lambda jid, **kw: next(seq))
+    answers = iter(["1", "x", "n"])
+    monkeypatch.setattr(jobs_cli.Prompt, "ask", lambda msg, **kw: next(answers))
+    jobs_cli.handle_jobs()
+    assert cancelled == []
+

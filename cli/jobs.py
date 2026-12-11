@@ -17,6 +17,7 @@ from rich.table import Table
 from cli.render import console
 from cli.review import handle_review
 from subgraphs.jobs import (
+    ACTIVE_STAGES,
     DONE,
     FAILED,
     FINAL_STAGES,
@@ -217,9 +218,13 @@ def handle_jobs(checkpointer=None) -> None:
         return
     selected_id = jobs[int(choice) - 1].id
 
+    archived_msg = "[dim]此工作已完成並移交下一步，或已從清單移除；請重新執行 /jobs 查看最新狀態。[/dim]"
     while True:
         job = get_job(selected_id, checkpointer=checkpointer)
         if not job:
+            return
+        if job.archived:
+            console.print(archived_msg)
             return
         render_job_detail(job)
 
@@ -252,6 +257,16 @@ def handle_jobs(checkpointer=None) -> None:
         ).upper()
         if act == "R":
             continue
+        if act in ("C", "X"):
+            latest = get_job(selected_id, checkpointer=checkpointer)
+            if not latest:
+                return
+            if latest.archived:
+                console.print(archived_msg)
+                return
+            if latest.stage not in ACTIVE_STAGES:
+                console.print(f"[yellow]工作狀態已變更為「{escape(latest.stage_label)}」，已重新整理畫面。[/yellow]")
+                continue
         if act == "C":
             notify_poll_now(job.id)
             if not is_background_running(job.id):

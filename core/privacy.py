@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import difflib
 import functools
 import hashlib
 import ipaddress
@@ -100,6 +101,58 @@ def remember_thread_mask_terms(terms: Iterable[str]) -> None:
 
 def current_thread_mask_terms() -> tuple[str, ...]:
     return _THREAD_MASK_TERMS.get()
+
+
+def _char_diffs(before: str, after: str) -> list[tuple[str, str]]:
+    """從單行文字擷取有差異的片段，並合併相距 ≤3 字元的小間隙 (避免 IP 各段被 '.' 拆散)"""
+    opcodes = difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes()
+    spans: list[tuple[int, int, int, int]] = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            continue
+        if spans and (i1 - spans[-1][1]) <= 3 and (j1 - spans[-1][3]) <= 3:
+            pi1, _, pj1, _ = spans[-1]
+            spans[-1] = (pi1, i2, pj1, j2)
+        else:
+            spans.append((i1, i2, j1, j2))
+    return [(before[i1:i2], after[j1:j2]) for i1, i2, j1, j2 in spans]
+
+
+def _diff_snippets(before: str, after: str, max_items: int = 8) -> str:
+    pairs: list[tuple[str, str]] = []
+    if "\n" in before or "\n" in after:
+        b_lines = before.splitlines()
+        a_lines = after.splitlines()
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, b_lines, a_lines, autojunk=False).get_opcodes():
+            if tag == "equal":
+                continue
+            if tag == "replace" and (i2 - i1) == (j2 - j1):
+                for bl, al in zip(b_lines[i1:i2], a_lines[j1:j2]):
+                    pairs.extend(_char_diffs(bl, al))
+            else:
+                pairs.append((" ".join(b_lines[i1:i2]), " ".join(a_lines[j1:j2])))
+    else:
+        pairs.extend(_char_diffs(before, after))
+
+    formatted: list[str] = []
+    for b_seg, a_seg in pairs[:max_items]:
+        b_txt = " ".join(b_seg.split())[:60] or "(無)"
+        a_txt = " ".join(a_seg.split())[:60] or "(已移除)"
+        formatted.append(f"{b_txt} → {a_txt}")
+    if len(pairs) > max_items:
+        formatted.append(f"…(+{len(pairs) - max_items})")
+    return " | ".join(formatted)
+
+
+def _trace(tag: str, before: str, after: str) -> None:
+    if not config.PRIVACY_MASK_TRACE or before == after:
+        return
+    from rich.markup import escape
+    from cli.render import console
+
+    diff_text = _diff_snippets(str(before), str(after))
+    if diff_text:
+        console.print(f"[dim magenta]🔒 [{tag}] {escape(diff_text)}[/dim magenta]", highlight=False)
 
 
 @dataclass(frozen=True)
@@ -465,6 +518,7 @@ class PrivacyMasker:
         if include_names:
             pat = self._compiled_forward_regex(extra_names=extra_names, min_auto_len=3)
             masked = self._replace_with_pattern(masked, pat)
+        _trace("正向遮罩", text, masked)
         return masked
 
     def unmask_text(self, text: str, extra_names: Iterable[str] = ()) -> str:
@@ -481,6 +535,7 @@ class PrivacyMasker:
         if _DELIM_L in out or _DELIM_R in out:
             out = out.replace(_DELIM_L, f"⚠{_DELIM_L}").replace(_DELIM_R, f"{_DELIM_R}⚠")
             out = out.replace("⚠⚠", "⚠")
+        _trace("反向還原", text, out)
         return out
 
     def has_masked_residue(self, text: str) -> bool:
@@ -556,6 +611,7 @@ class PrivacyMasker:
         cleaned_extra = sorted({t.strip() for t in extra_terms if t and t.strip()}, key=lambda x: (-len(x), x))
         if cleaned_extra:
             out = self._replace_outside_delims(out, cleaned_extra)
+        _trace("輸入遮罩", text, out)
         return out
 
     # ────────────────────────────── 工具輸出轉換 ──────────────────────────────
@@ -618,7 +674,9 @@ def mask_tool_output(tool_name: str, content: str, masker: PrivacyMasker) -> str
         return content
 
     if tool_name in _IP_ONLY_TEXT_TOOLS:
-        return masker.mask_ips_in_text(content)
+        out = masker.mask_ips_in_text(content)
+        _trace(f"Tool出口:{tool_name}", content, out)
+        return out
 
     omit_desc = tool_name in _OMIT_DESC_TOOLS
     extra_names = _extract_ticket_extra_names(content) if tool_name == "scan_and_parse_tickets" else ()
@@ -632,7 +690,9 @@ def mask_tool_output(tool_name: str, content: str, masker: PrivacyMasker) -> str
             lambda m: f"{m.group(1)}{masker.mask_name(m.group(2))}{m.group(3)}",
             content,
         )
-        return masker.mask_text(masked, extra_names=extra_names)
+        out = masker.mask_text(masked, extra_names=extra_names)
+        _trace(f"Tool出口:{tool_name}", content, out)
+        return out
 
     mask_group_key = (
         tool_name == "summarize_vm_resources"
@@ -644,7 +704,9 @@ def mask_tool_output(tool_name: str, content: str, masker: PrivacyMasker) -> str
             masked_obj = masker._mask_json_value(parsed, omit_desc=omit_desc, mask_group_key=mask_group_key)
     else:
         masked_obj = masker._mask_json_value(parsed, omit_desc=omit_desc, mask_group_key=mask_group_key)
-    return json.dumps(masked_obj, ensure_ascii=False, indent=2, default=str)
+    out = json.dumps(masked_obj, ensure_ascii=False, indent=2, default=str)
+    _trace(f"Tool出口:{tool_name}", content, out)
+    return out
 
 
 def _unmask_tool_kwargs(kwargs: dict[str, Any], masker: PrivacyMasker) -> dict[str, Any]:
@@ -657,6 +719,7 @@ def _unmask_tool_kwargs(kwargs: dict[str, Any], masker: PrivacyMasker) -> dict[s
             val = masker.unmask_name_value(val)
         elif k in ("target", "keyword"):
             val = masker.unmask_text(val)
+        _trace(f"Tool入口:{k}", v, val)
         out[k] = val
     return out
 

@@ -38,7 +38,7 @@ def _render_update(update: dict[str, Any], final_text: str) -> str:
                         print_thoughts(thoughts)
                 text = msg_text(msg).strip()
                 if text and msg.tool_calls and config.SHOW_AGENT_THOUGHTS:
-                    console.print(f"[yellow]💭 {escape(masker.unmask_text(text))}[/yellow]", highlight=False)
+                    console.print(f"[yellow]💭 {escape(text)}[/yellow]", highlight=False)
                 for tc in msg.tool_calls or []:
                     args = masker.unmask_text(json.dumps(tc.get("args", {}), ensure_ascii=False))
                     console.print(f"[cyan]🔧 {tc.get('name')}[/cyan] [dim]{escape(args[:200])}[/dim]", highlight=False)
